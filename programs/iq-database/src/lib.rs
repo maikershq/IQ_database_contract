@@ -37,7 +37,6 @@ pub mod iq_database {
 
     pub fn create_table(
         ctx: Context<CreateTable>,
-        database_id: u64,
         table_name: String,
     ) -> Result<()> {
         let root = &ctx.accounts.root_pda;
@@ -60,10 +59,8 @@ pub struct InitializeRoot<'info> {
         bump
     )]
     pub root_pda: Account<'info, RootPda>,
-
     #[account(mut)]
     pub signer: Signer<'info>,
-
     pub system_program: Program<'info, System>,
 }
 
@@ -80,26 +77,13 @@ pub struct UpdateRoot<'info> {
         constraint = root_pda.authorized_users.contains(&signer.key()) @ ErrorCode::Unauthorized
     )]
     pub root_pda: Account<'info, RootPda>,
-
     pub signer: Signer<'info>,
 }
 
 #[derive(Accounts)]
-#[instruction(database_id: u64, table_name: String)]
+#[instruction( table_name: String)]
 pub struct CreateTable<'info> {
-    #[account(
-        init,
-        payer = signer,
-       space = 8 + TablePda::INIT_SPACE,
-        seeds = [
-            b"table",
-            crate::ID.as_ref(),
-            database_id.to_le_bytes().as_ref(),
-            &keccak::hash(table_name.as_bytes()).to_bytes()[..32] // 32byte hash
-        ],
-        bump
-    )]
-    pub table_pda: Account<'info, TablePda>,
+
 
     #[account(
         seeds = [
@@ -108,11 +92,23 @@ pub struct CreateTable<'info> {
             root_pda.creator.as_ref()
         ],
         bump,
-        constraint = root_pda.database_id == database_id @ ErrorCode::InvalidDatabaseId,
         constraint = root_pda.authorized_users.contains(&signer.key()) @ ErrorCode::Unauthorized
 
     )]
     pub root_pda: Account<'info, RootPda>,
+    #[account(
+        init,
+        payer = signer,
+        space = 8 + TablePda::INIT_SPACE,
+        seeds = [
+            b"table",
+            crate::ID.as_ref(),
+            root_pda.database_id.to_le_bytes().as_ref(),
+            &keccak::hash(table_name.as_bytes()).to_bytes()[..32] // 32byte hash
+        ],
+        bump
+    )]
+    pub table_pda: Account<'info, TablePda>,
 
     #[account(mut)]
     pub signer: Signer<'info>,
