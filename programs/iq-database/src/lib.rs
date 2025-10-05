@@ -41,11 +41,6 @@ pub mod iq_database {
         table_name: String,
     ) -> Result<()> {
         let root = &ctx.accounts.root_pda;
-
-        require!(
-            root.authorized_users.contains(&ctx.accounts.signer.key()),
-            ErrorCode::Unauthorized
-        );
         ctx.accounts.table_pda.bump = ctx.bumps.table_pda;
         Ok(())
     }
@@ -113,7 +108,9 @@ pub struct CreateTable<'info> {
             root_pda.creator.as_ref()
         ],
         bump,
-        constraint = root_pda.database_id == database_id @ ErrorCode::InvalidDatabaseId
+        constraint = root_pda.database_id == database_id @ ErrorCode::InvalidDatabaseId,
+        constraint = root_pda.authorized_users.contains(&signer.key()) @ ErrorCode::Unauthorized
+
     )]
     pub root_pda: Account<'info, RootPda>,
 
