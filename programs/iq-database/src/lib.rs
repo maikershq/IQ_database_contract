@@ -151,8 +151,6 @@ fn generate_database_id(creator: &Pubkey) -> Result<u64> {
 pub enum ErrorCode {
     #[msg("Unauthorized: Signer not in authorized users list")]
     Unauthorized,
-    #[msg("Invalid database ID")]
-    InvalidDatabaseId,
     #[msg("Catalog address exceeds 88 characters")]
     CatalogAddressTooLong,
     #[msg("Too many authorized users (max 10)")]
