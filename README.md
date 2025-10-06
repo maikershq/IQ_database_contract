@@ -1,170 +1,154 @@
-#  IQ Database Program (Solana / Anchor)
+# 🧠 IQ Database System (On-Chain Structured DB)
 
-A lightweight **on-chain database registry system**, designed for fast and verifiable catalog management on Solana.  
-This program defines a **Root PDA** for each creator and allows registering **Table PDAs** deterministically from long hierarchical paths (e.g., `university/major/finance/studentlist/...`) using keccak hashing.
-
-The actual catalog structure is stored off-chain (e.g., using Code-In inscriptions), while the on-chain state acts as a verifiable index and permission layer.
+A lightweight, fully on-chain database system built with [Anchor](https://book.anchor-lang.com/) on Solana.  
+This program allows you to create table structures, store data as transactions, and record **immutable edit history** through a rolling hash mechanism — enabling verifiable state tracking even hundreds of years later.
 
 ---
 
-## Features
+## ✨ Core Concepts
 
-- **Root Initialization**
-    - Creates a deterministic Root PDA using the creator's wallet.
-    - Generates a `database_id` inside the contract (keccak-based).
-    - Stores:
-        - `creator`: the wallet that initialized the root.
-        - `database_id`: generated using creator + timestamp + slot.
-        - `tables_catalog_address`: external reference (e.g., Code-In txid).
-        - `authorized_users`: list of pubkeys allowed to modify the root.
-
-- **Catalog Syncing**
-    - Catalog structure is stored externally as plain text (JSON/map), typically using Code-In inscriptions.
-    - The program stores only the **inscription txid** as `tables_catalog_address` for quick lookup.
-
-- **Table Creation**
-    - Users can create lightweight Table PDAs using **the hash of a long path string**.
-    - Table PDA stores only `bump` — no heavy schema data on-chain.
-    - The path structure can be arbitrarily long (e.g. `university/major/finance/studentlist/...`).
-    - The hash is used as PDA seed to support **fast, deterministic lookup** by path hash.
+### 1. Root PDA (`initialize_root`)
+- Initializes the **root database object**.
+- Stores `table_names: Vec<Vec<u8>>`, which acts as the **catalog** of all tables created by a user.
+- Designed for dynamic updates — adding or editing tables will update this root structure.
+- With table name length ≤ 15, **100 tables can be stored for ~0.012 SOL rent**.
 
 ---
 
-## 📜 Instruction Overview
+### 2. Table Creation (`create_table`)
+- Creates a new **table PDA** with the following seeds:
 
-### 🟢 `initialize_root`
+```
+b"iqdb-table",
+crate::ID.as_ref(),
+root.key().as_ref(),
+table_name.as_ref(),
+```
+- Adds the table name to `root.table_names`.
+- Stores column definitions as `Vec<Vec<u8>>` inside the table PDA.
+- Also initializes an **instruction table PDA** (table_name + `b"instruction"`) for tracking edit operations.
+
+---
+
+### 3. Writing Data (`write_data`)
+- Writes data into the table PDA.
+- Uses the **rolling hash system** to keep a verifiable chain of updates in `tx_ref`.
+
+---
+
+### 4. Database Instructions (`database_instruction`)
+- Handles **Update** and **Delete** operations on table data.
+- Records changes in **both**:
+    - Table PDA (actual data change)
+    - Instruction PDA (operation log)
+
+This ensures the data change and its context are both on-chain.
+
+---
+
+## 🌀 Rolling Hash System
+
+Every change updates a lightweight rolling hash stored in a `TxRef` PDA:
 
 ```rust
-pub fn initialize_root(ctx: Context<InitializeRoot>) -> Result<()>;
+keccak(domain || prev_hash || new_tx)
 ```
 
-- Derives the Root PDA from:
-  ```
-  seeds = ["root", program_id, creator_pubkey]
-  ```
-- Sets:
-    - `creator`
-    - `database_id` (generated inside program)
-    - Empty `tables_catalog_address`
-    - `authorized_users = [creator]`
+- `seq`: Sequential counter for each update
+- `last_tx`: The most recent transaction ID
+- `rolling`: 32-byte keccak hash chaining all changes together
+
+This creates a **permanent, tamper-evident on-chain record** of all updates.  
+Even 300 years later, the entire DB history can be verified by re-hashing transactions in order.
 
 ---
 
-### 📝 `update_root`
+## 🧱 PDA Layout
 
-```rust
-pub fn update_root(
-    ctx: Context<UpdateRoot>,
-    tables_catalog_address: Option<String>,
-    authorized_users: Option<Vec<Pubkey>>,
-) -> Result<()>;
-```
-
-- Updates the external catalog txid and/or the list of authorized users.
-- Access restricted to signers in `authorized_users`.
-- `tables_catalog_address` max length: 88
-- `authorized_users` max length: 10
+| PDA Type            | Seeds                                                                 |
+|---------------------|-----------------------------------------------------------------------|
+| Root                | ["iqdb-root", program_id, user_pubkey]                               |
+| Table               | ["iqdb-table", program_id, root_pubkey, table_name]                  |
+| Instruction Table   | ["iqdb-table", program_id, root_pubkey, table_name, "instruction"]    |
+| TxRef (content)     | ["iqdb-txref", program_id, user_pubkey]                              |
+| TxRef (target)      | ["iqdb-txref", program_id, user_pubkey, "target"]                    |
 
 ---
 
-### 🧱 `create_table`
+## 📌 Program Entry Points
 
-```rust
-pub fn create_table(
-    ctx: Context<CreateTable>,
-    database_id: u64,
-    table_name: String,
-) -> Result<()>;
-```
-
-- Derives a new Table PDA using:
-  ```
-  seeds = ["table", program_id, database_id_le_bytes, keccak256(table_name)]
-  ```
-- `table_name` can be a long structured path string.
-- Signer must be in the root’s `authorized_users`.
-- Table PDA currently stores only `bump`.
-- Path lookup is done client-side by hashing the path string again and finding the PDA.
+| Function                  | Purpose |
+|----------------------------|---------|
+| `initialize_root`         | Initialize the root PDA for a user |
+| `create_table`           | Create a table PDA and register it in the root |
+| `write_data`             | Insert new row data into a table |
+| `database_instruction`   | Perform Update/Delete and log in instruction PDA |
 
 ---
 
-## 🧱 Account Structures
+## 🧰 Data Structures
 
-### **Root PDA**
+### `Root`
 ```rust
-#[account]
-pub struct RootPda {
+pub struct Root {
     pub creator: Pubkey,
-    pub database_id: u64,
-    pub tables_catalog_address: String,
-    pub authorized_users: Vec<Pubkey>,
+    pub table_names: Vec<Vec<u8>>,
 }
 ```
 
-- Seed: `["root", program_id, creator_pubkey]`
-
-| Field                     | Type       | Description                                      |
-|---------------------------|------------|--------------------------------------------------|
-| `creator`                 | `Pubkey`   | Wallet that initialized the root                |
-| `database_id`             | `u64`      | Generated database id (keccak)                     |
-| `tables_catalog_address`  | `String`   | External reference (e.g., Code-In inscription)  |
-| `authorized_users`        | `Vec<Pubkey>` | Access control list (max 10 users)             |
-
----
-
-### **Table PDA**
+### `Table`
 ```rust
-#[account]
-pub struct TablePda {
-    pub bump: u8,
+pub struct Table {
+    pub column_names: Vec<Vec<u8>>,
 }
 ```
 
-- Seed: `["table", program_id, database_id_le_bytes, keccak256(path)]`
-- Lightweight account used only as index & verification point.
-
----
-
-## 🌐 External Catalog
-
-The entire catalog structure is inscribed as **plain text** (e.g., JSON) using Code-In or another inscription system.  
-Clients can:
-- Fetch catalog text off-chain quickly (like Web2)
-- Derive table path → keccak hash → PDA address deterministically
-- Interact with Table PDA for verification / permission checks
-
----
-
-## 🚀 Deployment & IDL
-
-### Build
-```bash
-anchor build --verifiable
-```
-
-### Deploy (Devnet example)
-```bash
-solana config set --url https://api.devnet.solana.com
-solana program deploy   --keypair ~/.config/solana/id.json   --program-id target/deploy/iq_database-keypair.json   target/verifiable/iq_database.so
-```
-
-### Upload IDL
-```bash
-anchor idl init <PROGRAM_ID> target/idl/iq_database.json   --provider.cluster devnet   --provider.wallet ~/.config/solana/id.json
-```
-
-### Upgrade IDL (after changes)
-```bash
-anchor idl upgrade <PROGRAM_ID> target/idl/iq_database.json   --provider.cluster devnet   --provider.wallet ~/.config/solana/id.json
+### `TxRef`
+```rust
+pub struct TxRef {
+    pub seq: u64,
+    pub last_tx: Vec<u8>,
+    pub rolling: [u8; 32],
+}
 ```
 
 ---
 
-## 📝 TODO
+## 🚀 Deployment
 
-- [ ] Add optional metadata to Table PDA (e.g. schema hash, created_by)
-- [ ] Add query helpers for listing tables
-- [ ] Add Merkle-based write auth (optional)
-- [ ] Integration hooks with Code-In for auto catalog updates
+Make sure Solana test validator is running:
+```bash
+solana-test-validator
+```
+Then deploy with Anchor:
+```bash
+anchor deploy
+```
 
 ---
+
+## 🧪 Example Flow
+
+```bash
+# 1. Initialize root
+anchor test -- --nocapture
+
+# 2. Create a table with columns
+# (Use your TS or Rust client to call create_table)
+
+# 3. Write data (insert rows)
+# 4. Use database_instruction to update/delete rows
+# 5. Verify history by reading TxRef rolling hash chain
+```
+
+---
+
+## 🌐 Why This Matters
+
+This system is designed for **long-term, trustless data preservation**.  
+Unlike typical off-chain DBs, here **every change is cryptographically chained and stored on Solana**, making your application’s history **verifiable even in centuries to come**.
+
+---
+
+🧠 Author: Zo & SpaceBun  
+⚡ Solana + Anchor + Rolling Hash DB
