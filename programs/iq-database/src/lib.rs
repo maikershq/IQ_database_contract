@@ -1,158 +1,323 @@
 use anchor_lang::prelude::*;
 use anchor_lang::solana_program::keccak;
+use anchor_lang::solana_program::keccak::hashv;
+use anchor_lang::solana_program::keccak::hash as keccak_hash;
 
 declare_id!("7Vk5JJDxUBAaaAkpYQpWYCZNz4SVPm3mJFSxrBzTQuAX");
+const DOMAIN_CONTENT: &[u8] = b"iqdb:roll:content";
+const DOMAIN_TARGET:  &[u8] = b"iqdb:roll:target";
+//Tools
+fn state_update_with_rolling(txref: &mut TxRef, domain: &[u8], new_tx: &[u8]) -> Result<()> {
+    require!(new_tx.len() <= 90, IqErr::TxTooLong);
+    let next_seq = bump_seq(txref.seq)?;
+    let next_roll = roll_minimal(&txref.rolling, domain, new_tx);
+    txref.seq = next_seq;
+    txref.last_tx = new_tx.to_vec();
+    txref.rolling = next_roll;
+    Ok(())
+}
 
+// made the rolling, for ensure we can find the state change history directly.
+fn roll_minimal(prev: &[u8; 32], domain: &[u8], new_bytes: &[u8]) -> [u8; 32] {
+    keccak_hash(&[domain, prev, new_bytes].concat()).0
+}
+
+fn bump_seq(prev: u64) -> core::result::Result<u64, IqErr> {
+    prev.checked_add(1).ok_or(IqErr::Overflow)
+}
+
+fn ensure_root_push_capacity(root_ai: &AccountInfo, root: &Root, new_name: &[u8]) -> Result<()> {
+    let new_len = new_name.len();
+    //need : 8(discr) + 32(creator) + 4(vec len) + Σ(4 + name_len)
+    let mut need = 8 + 32 + 4;
+    for n in root.table_names.iter() {
+        need += 4 + n.len();
+    }
+    need += 4 + new_len;
+
+    let have = root_ai.data_len();
+    if need > have {
+        msg!("Root realloc required. have={}, need={}, missing={}", have, need, need - have);
+        return Err(IqErr::NeedsRealloc.into());
+    }
+    Ok(())
+}
+fn size_of_vecvec_u8(cols: &[Vec<u8>]) -> usize {
+    let mut sz = 4;
+    for c in cols {
+        sz += 4 + c.len();
+    }
+    sz
+}
+
+fn ensure_table_columns_fit(table_ai: &AccountInfo, cols: &[Vec<u8>]) -> Result<()> {
+    let have = table_ai.data_len();
+    let need = 8 + size_of_vecvec_u8(cols);
+    if need > have {
+        msg!("Table realloc required. have={}, need={}, missing={}", have, need, need - have);
+        return Err(IqErr::NeedsRealloc.into());
+    }
+    Ok(())
+}
 #[program]
 pub mod iq_database {
     use super::*;
 
     pub fn initialize_root(ctx: Context<InitializeRoot>) -> Result<()> {
-        let root = &mut ctx.accounts.root_pda;
+        let root = &mut ctx.accounts.root;
         root.creator = ctx.accounts.signer.key();
-        root.database_id = generate_database_id(&ctx.accounts.signer.key())?;
-        root.tables_catalog_address = String::new();
-        root.authorized_users = vec![ctx.accounts.signer.key()];
+        root.table_names = Vec::<Vec<u8>>::new();
         Ok(())
     }
 
-    pub fn update_root(
-        ctx: Context<UpdateRoot>,
-        tables_catalog_address: Option<String>,
-        authorized_users: Option<Vec<Pubkey>>,
-    ) -> Result<()> {
-        let root = &mut ctx.accounts.root_pda;
-
-        if let Some(catalog) = tables_catalog_address {
-            require!(catalog.len() <= 88, ErrorCode::CatalogAddressTooLong);
-            root.tables_catalog_address = catalog;
-        }
-
-        if let Some(users) = authorized_users {
-            require!(users.len() <= 10, ErrorCode::TooManyAuthorizedUsers);
-            root.authorized_users = users;
-        }
-        Ok(())
-    }
 
     pub fn create_table(
         ctx: Context<CreateTable>,
-        table_name: String,
+        table_name: Vec<u8>,
+        column_names: Vec<Vec<u8>>,
     ) -> Result<()> {
-        let root = &ctx.accounts.root_pda;
-        ctx.accounts.table_pda.bump = ctx.bumps.table_pda;
+        require!(!table_name.is_empty(), IqErr::EmptyName);
+        require!(!column_names.is_empty(), IqErr::EmptyColumns);
+
+        let root_ai = ctx.accounts.root.to_account_info();
+        let root_ref: &Root = &*ctx.accounts.root;
+        ensure_root_push_capacity(&root_ai, root_ref, &table_name)?;
+
+        let root = &mut ctx.accounts.root;
+        root.table_names.push(table_name.clone());
+
+
+        let table_ai = ctx.accounts.table.to_account_info();
+        ensure_table_columns_fit(&table_ai, &column_names)?;
+
+
+        let table = &mut ctx.accounts.table;
+        table.column_names = column_names;
+
+        let inst_bump = ctx.bumps.instruction_table;
+        ctx.accounts.instruction_table.bump = inst_bump;
+
         Ok(())
     }
+
+    pub fn write_data(
+        ctx: Context<UseTableByName>,
+        table_name: Vec<u8>,
+        row_json_tx: Vec<u8>,    // = transaction address (DB transaction)
+    ) -> Result<()> {
+        //need to include UseTableByName . is it good  ?
+        state_update_with_rolling(&mut ctx.accounts.tx_ref, DOMAIN_CONTENT, &row_json_tx)?;
+        Ok(())
+    }
+
+
+    pub fn database_instruction(
+        ctx: Context<UseInstructionTableByName>,
+        table_name: Vec<u8>,
+        mode: EditMode,
+        target_tx: Vec<u8>,
+        content_json_tx: Vec<u8>,
+    ) -> Result<()> {
+
+        state_update_with_rolling(&mut ctx.accounts.tx_ref, DOMAIN_CONTENT, &content_json_tx)?;
+        state_update_with_rolling(&mut ctx.accounts.target_tx_ref, DOMAIN_TARGET, &target_tx)?;
+        Ok(())
+    }
+
 }
+#[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy)]
+pub enum EditMode { Update, Delete }
+
+#[account]
+pub struct Root {
+    pub creator: Pubkey,
+    pub table_names: Vec<Vec<u8>>,
+}
+
+#[account]
+pub struct Table {
+    pub column_names: Vec<Vec<u8>>,
+}
+
+#[account]
+pub struct InstructionTable {
+    pub bump: u8,
+}
+
+#[account]
+pub struct TxRef {
+    pub seq: u64,                 // increase seq
+    pub last_tx: Vec<u8>,         // recent transaction
+    pub rolling: [u8; 32],        // rolling hash
+}
+
 
 #[derive(Accounts)]
 pub struct InitializeRoot<'info> {
     #[account(
         init,
         payer = signer,
-        space = 8 + RootPda::INIT_SPACE,
+        space = 8 + 32 + 4 + 1000, // disc + creator + vec_len
+        seeds = [b"iqdb-root", crate::ID.as_ref(), signer.key().as_ref()],
+        bump
+    )]
+    pub root: Account<'info, Root>,
+
+    #[account(
+      init, payer = signer,
+      space = 8 + 8 + 4 + 90 + 32,
+      seeds = [b"iqdb-txref", crate::ID.as_ref(), signer.key().as_ref()],
+      bump
+    )]
+    pub tx_ref: Account<'info, TxRef>,
+
+    #[account(
+      init, payer = signer,
+      space = 8 + 8 + 4 + 90 + 32,
+      seeds = [b"iqdb-txref", crate::ID.as_ref(), signer.key().as_ref(), b"target"],
+      bump
+    )]
+    pub target_tx_ref: Account<'info, TxRef>,
+
+    #[account(mut)]
+    pub signer: Signer<'info>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+#[instruction(table_name: Vec<u8>)]
+pub struct CreateTable<'info> {
+    #[account(
+        mut,
+        seeds = [b"iqdb-root", crate::ID.as_ref(), signer.key().as_ref()],
+        bump
+    )]
+    pub root: Account<'info, Root>,
+    #[account(mut)]
+    pub signer: Signer<'info>,
+
+    #[account(
+        init,
+        payer = signer,
+        space = 8 + 4 + 200 ,
+        seeds = [b"iqdb-table", crate::ID.as_ref(),  root.key().as_ref(),  table_name.as_ref(),],
+        bump
+    )]
+    pub table: Account<'info, Table>,
+
+    #[account(
+        init,
+        payer = signer,
+        space = 8 + 1,
         seeds = [
-            b"root",
+            b"iqdb-table",
+            crate::ID.as_ref(),
+            root.key().as_ref(),
+            table_name.as_ref(),
+            b"instruction",
+        ],
+        bump
+    )]
+    /// CHECK: no data stored
+    pub instruction_table: Account<'info, InstructionTable>,
+
+    pub system_program: Program<'info, System>,
+}
+
+
+#[derive(Accounts)]
+#[instruction(table_name: Vec<u8>)]
+pub struct UseTableByName<'info> {
+    #[account(
+        seeds = [
+            b"iqdb-root",
             crate::ID.as_ref(),
             signer.key().as_ref()
         ],
         bump
     )]
-    pub root_pda: Account<'info, RootPda>,
-    #[account(mut)]
-    pub signer: Signer<'info>,
-    pub system_program: Program<'info, System>,
-}
-
-#[derive(Accounts)]
-pub struct UpdateRoot<'info> {
-    #[account(
-        mut,
-        seeds = [
-            b"root",
-            crate::ID.as_ref(),
-            root_pda.creator.as_ref()  // make this creator not signer
-        ],
-        bump,
-        constraint = root_pda.authorized_users.contains(&signer.key()) @ ErrorCode::Unauthorized
-    )]
-    pub root_pda: Account<'info, RootPda>,
-    pub signer: Signer<'info>,
-}
-
-#[derive(Accounts)]
-#[instruction( table_name: String)]
-pub struct CreateTable<'info> {
-
+    pub root: Account<'info, Root>,
 
     #[account(
         seeds = [
-            b"root",
+            b"iqdb-table",
             crate::ID.as_ref(),
-            root_pda.creator.as_ref()
-        ],
-        bump,
-        constraint = root_pda.authorized_users.contains(&signer.key()) @ ErrorCode::Unauthorized
-
-    )]
-    pub root_pda: Account<'info, RootPda>,
-    #[account(
-        init,
-        payer = signer,
-        space = 8 + TablePda::INIT_SPACE,
-        seeds = [
-            b"table",
-            crate::ID.as_ref(),
-            root_pda.database_id.to_le_bytes().as_ref(),
-            &keccak::hash(table_name.as_bytes()).to_bytes()[..32] // 32byte hash
+            root.key().as_ref(),
+            table_name.as_ref(),
         ],
         bump
     )]
-    pub table_pda: Account<'info, TablePda>,
+    pub table: Account<'info, Table>,
 
-    #[account(mut)]
+    #[account(
+        mut,
+        seeds = [b"iqdb-txref", crate::ID.as_ref(), signer.key().as_ref()],
+        bump
+    )]
+    pub tx_ref: Account<'info, TxRef>,
+
     pub signer: Signer<'info>,
-
-    pub system_program: Program<'info, System>,
 }
 
-#[account]
-#[derive(InitSpace)]
-pub struct RootPda {
-    pub creator: Pubkey,
-    pub database_id: u64,
-    #[max_len(88)]
-    pub tables_catalog_address: String,
-    #[max_len(10)]
-    pub authorized_users: Vec<Pubkey>,
-}
+#[derive(Accounts)]
 
-#[account]
-#[derive(InitSpace)]
-pub struct TablePda {
-    pub bump: u8,
-}
+#[instruction(table_name: Vec<u8>)]
+pub struct UseInstructionTableByName<'info> {
+    #[account(
+        seeds = [
+            b"iqdb-root",
+            crate::ID.as_ref(),
+            signer.key().as_ref()
+        ],
+        bump
+    )]
+    pub root: Account<'info, Root>,
 
-fn generate_database_id(creator: &Pubkey) -> Result<u64> {
-    let clock = Clock::get()?;
+    #[account(
+        seeds = [
+            b"iqdb-table",
+            crate::ID.as_ref(),
+            root.key().as_ref(),
+             table_name.as_ref(),
+            b"instruction",
+        ],
+        bump
+    )]
+    pub instruction_table: Account<'info, InstructionTable>,
 
-    let hash = keccak::hashv(&[
-        creator.as_ref(),
-        &clock.unix_timestamp.to_le_bytes(),
-        &clock.slot.to_le_bytes(),
-    ]);
+    #[account(
+        mut,
+        seeds = [b"iqdb-txref", crate::ID.as_ref(), signer.key().as_ref()],
+        bump
+    )]
+    pub tx_ref: Account<'info, TxRef>,
 
-    let mut bytes = [0u8; 8];
-    bytes.copy_from_slice(&hash.to_bytes()[..8]);
-    Ok(u64::from_le_bytes(bytes))
+    #[account(
+        mut,
+        seeds = [b"iqdb-txref", crate::ID.as_ref(), signer.key().as_ref(), b"target"],
+        bump
+    )]
+    pub target_tx_ref: Account<'info, TxRef>,
+
+    pub signer: Signer<'info>,
 }
 
 #[error_code]
-pub enum ErrorCode {
-    #[msg("Unauthorized: Signer not in authorized users list")]
-    Unauthorized,
-    #[msg("Catalog address exceeds 88 characters")]
-    CatalogAddressTooLong,
-    #[msg("Too many authorized users (max 10)")]
-    TooManyAuthorizedUsers,
+pub enum IqErr {
+    #[msg("Name cannot be empty")]
+    EmptyName,
+    #[msg("At least one column is required")]
+    EmptyColumns,
+    #[msg("UTF-8 invalid")]
+    InvalidUtf8,
+    #[msg("Table already exists")]
+    TableExists,
+    #[msg("Reallocation needed; not performed")]
+    NeedsRealloc,
+    #[msg("Row schema mismatch")]
+    SchemaMismatch,
+    #[msg("Tx id too long")]
+    TxTooLong,
+    #[msg("Overflow")]
+    Overflow,
 }
