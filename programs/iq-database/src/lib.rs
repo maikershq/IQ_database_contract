@@ -103,7 +103,9 @@ fn ensure_root_tables_fit(root_ai: &AccountInfo, names: &[Vec<u8>]) -> Result<()
     }
     Ok(())
 }
-
+fn id_col_in_column_names(column_names: &Vec<Vec<u8>>, id_col: &Vec<u8>) -> bool {
+    column_names.iter().any(|c| c == id_col)
+}
 #[program]
 pub mod iq_database {
     use super::*;
@@ -125,8 +127,8 @@ pub mod iq_database {
     ) -> Result<()> {
         require!(!table_name.is_empty(), IqErr::EmptyName);
         require!(!column_names.is_empty(), IqErr::EmptyColumns);
-        // 필요 시
         require!(!id_col.is_empty(), IqErr::EmptyIdCol);
+        require!(id_col_in_column_names(&column_names, &id_col), IqErr::IdColNotInColumns);
 
         let table_ai = ctx.accounts.table.to_account_info();
         ensure_table_fits(&table_ai, &column_names, &id_col, &ext_keys)?;
@@ -162,6 +164,7 @@ pub mod iq_database {
         require!(!column_names.is_empty(), IqErr::EmptyColumns);
         require!(!id_col.is_empty(), IqErr::EmptyIdCol);
         require_keys_eq!(ctx.accounts.root.creator, ctx.accounts.signer.key(), IqErr::Unauthorized);
+        require!(id_col_in_column_names(&column_names, &id_col), IqErr::IdColNotInColumns);
 
         let table_ai = ctx.accounts.table.to_account_info();
         ensure_table_fits(&table_ai, &column_names, &id_col, &ext_keys)?;
@@ -457,6 +460,8 @@ pub enum IqErr {
     Overflow,
     #[msg("ID column is required")]
     EmptyIdCol,
+    #[msg("ID column must exist in column_names")]
+    IdColNotInColumns,
 }
 
 // DB PDA :
