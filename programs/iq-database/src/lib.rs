@@ -11,12 +11,21 @@ fn state_update_with_rolling(txref: &mut TxRef, domain: &[u8], new_tx: &[u8]) ->
     require!(new_tx.len() <= 90, IqErr::TxTooLong);
     let next_seq = bump_seq(txref.seq)?;
     let next_roll = roll_minimal(&txref.rolling, domain, new_tx);
-    txref.seq = next_seq;
-    txref.last_tx = new_tx.to_vec();
-    txref.rolling = next_roll;
+    txref.seq = next_seq;//change number
+    txref.last_tx = new_tx.to_vec(); // change history transaction
+    txref.rolling = next_roll;// data change.
     Ok(())
 }
+// 1 < 2 < 3 < 4
+// user: gimme 2 data and math
+// this by the math
 
+// PDA + "cat_food" + ca
+
+/// user can exactly go over there
+/// without bringing all of infomation of the database.
+///
+///
 // made the rolling, for ensure we can find the state change history directly.
 fn roll_minimal(prev: &[u8; 32], domain: &[u8], new_bytes: &[u8]) -> [u8; 32] {
     keccak_hash(&[domain, prev, new_bytes].concat()).0
@@ -42,12 +51,36 @@ fn ensure_root_push_capacity(root_ai: &AccountInfo, root: &Root, new_name: &[u8]
     }
     Ok(())
 }
+
 fn size_of_vecvec_u8(cols: &[Vec<u8>]) -> usize {
     let mut sz = 4;
     for c in cols {
         sz += 4 + c.len();
     }
     sz
+}
+fn size_of_vec_u8(v: &Vec<u8>) -> usize {
+    4 + v.len()  // Vec<u8> 직렬화: 4바이트(len) + 데이터
+}
+fn size_of_table(table: &Table) -> usize {
+    size_of_vecvec_u8(&table.column_names)
+        + size_of_vec_u8(&table.id_col)
+        + size_of_vecvec_u8(&table.ext_keys)
+}
+fn ensure_table_fits(table_ai: &AccountInfo, column_names: &Vec<Vec<u8>>, id_col: &Vec<u8>, ext_keys: &Vec<Vec<u8>>) -> Result<()> {
+
+    let have = table_ai.data_len();
+
+    let need = 8
+        + size_of_vecvec_u8(column_names)
+        + size_of_vec_u8(id_col)
+        + size_of_vecvec_u8(ext_keys);
+
+    if need > have {
+        msg!("Table realloc required. have={}, need={}, missing={}", have, need, need - have);
+        return Err(IqErr::NeedsRealloc.into());
+    }
+    Ok(())
 }
 
 fn ensure_table_columns_fit(table_ai: &AccountInfo, cols: &[Vec<u8>]) -> Result<()> {
@@ -59,6 +92,18 @@ fn ensure_table_columns_fit(table_ai: &AccountInfo, cols: &[Vec<u8>]) -> Result<
     }
     Ok(())
 }
+
+fn ensure_root_tables_fit(root_ai: &AccountInfo, names: &[Vec<u8>]) -> Result<()> {
+    // Root account layout: 8(discriminator) + 32(creator) + Vec<Vec<u8>>
+    let have = root_ai.data_len();
+    let need = 8 + 32 + size_of_vecvec_u8(names);
+    if need > have {
+        msg!("Root realloc required. have={}, need={}, missing={}", have, need, need - have);
+        return Err(IqErr::NeedsRealloc.into());
+    }
+    Ok(())
+}
+
 #[program]
 pub mod iq_database {
     use super::*;
@@ -75,9 +120,16 @@ pub mod iq_database {
         ctx: Context<CreateTable>,
         table_name: Vec<u8>,
         column_names: Vec<Vec<u8>>,
+        id_col: Vec<u8>,
+        ext_keys: Vec<Vec<u8>>,
     ) -> Result<()> {
         require!(!table_name.is_empty(), IqErr::EmptyName);
         require!(!column_names.is_empty(), IqErr::EmptyColumns);
+        // 필요 시
+        require!(!id_col.is_empty(), IqErr::EmptyIdCol);
+
+        let table_ai = ctx.accounts.table.to_account_info();
+        ensure_table_fits(&table_ai, &column_names, &id_col, &ext_keys)?;
 
         let root_ai = ctx.accounts.root.to_account_info();
         let root_ref: &Root = &*ctx.accounts.root;
@@ -87,15 +139,53 @@ pub mod iq_database {
         root.table_names.push(table_name.clone());
 
 
-        let table_ai = ctx.accounts.table.to_account_info();
-        ensure_table_columns_fit(&table_ai, &column_names)?;
-
-
         let table = &mut ctx.accounts.table;
         table.column_names = column_names;
+        table.id_col = id_col;
+        table.ext_keys = ext_keys;
 
         let inst_bump = ctx.bumps.instruction_table;
         ctx.accounts.instruction_table.bump = inst_bump;
+
+        Ok(())
+    }
+
+ 
+    pub fn update_table(
+        ctx: Context<UpdateTableByName>,
+        table_name: Vec<u8>,
+        column_names: Vec<Vec<u8>>,
+        id_col: Vec<u8>,
+        ext_keys: Vec<Vec<u8>>,
+    ) -> Result<()> {
+        require!(!table_name.is_empty(), IqErr::EmptyName);
+        require!(!column_names.is_empty(), IqErr::EmptyColumns);
+        require!(!id_col.is_empty(), IqErr::EmptyIdCol);
+        require_keys_eq!(ctx.accounts.root.creator, ctx.accounts.signer.key(), IqErr::Unauthorized);
+
+        let table_ai = ctx.accounts.table.to_account_info();
+        ensure_table_fits(&table_ai, &column_names, &id_col, &ext_keys)?;
+
+        let table = &mut ctx.accounts.table;
+        table.column_names = column_names;
+        table.id_col = id_col;
+        table.ext_keys = ext_keys;
+
+        Ok(())
+    }
+
+    pub fn update_root_table_list(
+        ctx: Context<UpdateRootTableList>,
+        new_table_names: Vec<Vec<u8>>,
+    ) -> Result<()> {
+        require_keys_eq!(ctx.accounts.root.creator, ctx.accounts.signer.key(), IqErr::Unauthorized);
+
+        let root_ai = ctx.accounts.root.to_account_info();
+        ensure_root_tables_fit(&root_ai, &new_table_names)?;
+
+
+        let root = &mut ctx.accounts.root;
+        root.table_names = new_table_names;
 
         Ok(())
     }
@@ -114,19 +204,18 @@ pub mod iq_database {
     pub fn database_instruction(
         ctx: Context<UseInstructionTableByName>,
         table_name: Vec<u8>,
-        mode: EditMode,
         target_tx: Vec<u8>,
         content_json_tx: Vec<u8>,
     ) -> Result<()> {
 
         state_update_with_rolling(&mut ctx.accounts.tx_ref, DOMAIN_CONTENT, &content_json_tx)?;
-        state_update_with_rolling(&mut ctx.accounts.target_tx_ref, DOMAIN_TARGET, &target_tx)?;
+        state_update_with_rolling(&mut ctx.accounts.target_tx_ref, DOMAIN_TARGET, &target_tx)?; // target table
+
         Ok(())
     }
 
+
 }
-#[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy)]
-pub enum EditMode { Update, Delete }
 
 #[account]
 pub struct Root {
@@ -137,6 +226,8 @@ pub struct Root {
 #[account]
 pub struct Table {
     pub column_names: Vec<Vec<u8>>,
+    pub id_col: Vec<u8>,
+    pub ext_keys:  Vec<Vec<u8>>,
 }
 
 #[account]
@@ -197,11 +288,15 @@ pub struct CreateTable<'info> {
     pub signer: Signer<'info>,
 
     #[account(
-        init,
-        payer = signer,
-        space = 8 + 4 + 200 ,
-        seeds = [b"iqdb-table", crate::ID.as_ref(),  root.key().as_ref(),  table_name.as_ref(),],
-        bump
+    init,
+    payer = signer,
+
+    space = 8
+        + (4 + 50 * (4 + 32))    // column_names: 50 items, each 32
+        + (4 + 64)               // id_col: 64byte
+        + (4 + 16 * (4 + 32)),   // ext_keys: asshume 32byte, 16 items
+    seeds = [b"iqdb-table", crate::ID.as_ref(),  root.key().as_ref(),  table_name.as_ref()],
+    bump
     )]
     pub table: Account<'info, Table>,
 
@@ -224,8 +319,45 @@ pub struct CreateTable<'info> {
     pub system_program: Program<'info, System>,
 }
 
+#[derive(Accounts)]
+#[instruction(table_name: Vec<u8>)]
+pub struct UpdateTableByName<'info> {
+    #[account(
+        seeds = [
+            b"iqdb-root",
+            crate::ID.as_ref(),
+            signer.key().as_ref()
+        ],
+        bump
+    )]
+    pub root: Account<'info, Root>,
+    #[account(
+        mut,
+        seeds = [
+            b"iqdb-table",
+            crate::ID.as_ref(),
+            root.key().as_ref(),
+            table_name.as_ref(),
+        ],
+        bump
+    )]
+    pub table: Account<'info, Table>,
+    pub signer: Signer<'info>,
+}
 
 #[derive(Accounts)]
+pub struct UpdateRootTableList<'info> {
+    #[account(
+        mut,
+        seeds = [b"iqdb-root", crate::ID.as_ref(), signer.key().as_ref()],
+        bump
+    )]
+    pub root: Account<'info, Root>,
+    pub signer: Signer<'info>,
+}
+
+#[derive(Accounts)]
+
 #[instruction(table_name: Vec<u8>)]
 pub struct UseTableByName<'info> {
     #[account(
@@ -301,9 +433,12 @@ pub struct UseInstructionTableByName<'info> {
 
     pub signer: Signer<'info>,
 }
+// to put it easy, target tx looks like : { tx: txid, table: table_name }
 
 #[error_code]
 pub enum IqErr {
+    #[msg("Unauthorized")]
+    Unauthorized,
     #[msg("Name cannot be empty")]
     EmptyName,
     #[msg("At least one column is required")]
@@ -320,4 +455,16 @@ pub enum IqErr {
     TxTooLong,
     #[msg("Overflow")]
     Overflow,
+    #[msg("ID column is required")]
+    EmptyIdCol,
 }
+
+// DB PDA :
+// we saving the map of data ,
+// txref trabsaction db pda :
+// step 1. write the data to the user dbpda first(txref) ,
+//  step 2. write that txId to the Table pda { txid: txref, ....}
+
+// so that we can search teh table pda and go over the txid, they have the data
+// the reason why I made the txref is because we can save the storage space,
+// if we dont have it, we need to make the storage by the table
